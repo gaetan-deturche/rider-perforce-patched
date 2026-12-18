@@ -108,9 +108,17 @@ class PerforceReadOnlyFileStateManager(private val myProject: Project, private v
 
   private fun initializeWritableFiles(root: VirtualFile): Set<VirtualFile> {
     val newWritableFiles = buildSet {
-      myVcsManager.iterateVfUnderVcsRoot(root) { virtualFile ->
-        addFileIfWritable(virtualFile)
-        true
+      if (PerforceLoadedTreeWalker.isEnabled()) {
+        PerforceLoadedTreeWalker.iterate(myProject, root) { virtualFile ->
+          addFileIfWritable(virtualFile)
+          true
+        }
+      }
+      else {
+        myVcsManager.iterateVfUnderVcsRoot(root) { virtualFile ->
+          addFileIfWritable(virtualFile)
+          true
+        }
       }
     }
     synchronized(myWritableFiles) {

@@ -13,6 +13,7 @@ import com.intellij.openapi.vcs.changes.VcsIgnoreManager;
 import com.intellij.openapi.vcs.impl.VcsRootIterator;
 import com.intellij.openapi.vfs.LocalFileSystem;
 import com.intellij.openapi.vfs.VirtualFile;
+import com.intellij.util.Processor;
 import com.intellij.util.containers.MultiMap;
 import com.intellij.vcsUtil.VcsUtil;
 import org.jetbrains.annotations.NotNull;
@@ -66,7 +67,8 @@ public abstract class UnversionedScopeScanner {
           if (vFile != null) {
             localFiles.remove(vFile);
           }
-          else {
+          // a file under a directory the walk never listed is unknown, not missing
+          else if (!PerforceLoadedTreeWalker.isEnabled() || PerforceLoadedTreeWalker.isParentListed(FileUtil.toSystemIndependentName(path))) {
             if (LOG.isDebugEnabled()) {
               LOG.debug("locally missing file reported: " + path);
             }
@@ -143,7 +145,7 @@ public abstract class UnversionedScopeScanner {
     }
 
     final Set<VirtualFile> localFiles = new HashSet<>();
-    VcsRootIterator.iterateExistingInsideScope(scope, file -> {
+    Processor<VirtualFile> collector = file -> {
       if (!file.isDirectory() && !skipPotentiallyIgnored(file)) {
         localFiles.add(file);
       }
@@ -151,7 +153,22 @@ public abstract class UnversionedScopeScanner {
         checkCanceled();
       }
       return true;
-    });
+    };
+    if (PerforceLoadedTreeWalker.isEnabled()) {
+      for (FilePath root : roots) {
+        VirtualFile vRoot = root.getVirtualFile();
+        if (vRoot == null || !vRoot.isValid()) continue;
+        if (vRoot.isDirectory()) {
+          PerforceLoadedTreeWalker.iterate(myProject, vRoot, collector);
+        }
+        else {
+          collector.process(vRoot);
+        }
+      }
+    }
+    else {
+      VcsRootIterator.iterateExistingInsideScope(scope, collector);
+    }
     return localFiles;
   }
 
