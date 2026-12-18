@@ -185,5 +185,7 @@
   <applicationListeners>
     <listener class="org.jetbrains.idea.perforce.application.P4LocalChangesRefresher"
               topic="com.intellij.openapi.application.ApplicationActivationListener" />
+    <listener class="org.jetbrains.idea.perforce.application.PerforcePatchedUpdateSource"
+              topic="com.intellij.ide.AppLifecycleListener"/>
   </applicationListeners>
 </idea-plugin>
