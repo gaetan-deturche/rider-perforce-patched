@@ -1,0 +1,4 @@
+org/jetbrains/idea/perforce/application/PerforceLoadedTreeWalker.java
+org/jetbrains/idea/perforce/application/PerforcePatchedUpdateSource.kt
+org/jetbrains/idea/perforce/application/PerforceReadOnlyFileStateManager.kt
+org/jetbrains/idea/perforce/application/UnversionedScopeScanner.java

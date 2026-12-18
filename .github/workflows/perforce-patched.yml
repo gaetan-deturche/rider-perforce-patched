@@ -1,0 +1,181 @@
+name: Patched Perforce plugin
+
+# Daily: builds the patch for the newest Rider release and publishes it if that release has no build yet.
+# Manual: any Rider version (e.g. 2026.3.1). Push: build check only, nothing is published.
+on:
+  schedule:
+    - cron: '23 5 * * *'
+  workflow_dispatch:
+    inputs:
+      rider_version:
+        description: 'Rider version to build for (e.g. 2026.3.1). Empty = newest release.'
+        required: false
+        default: ''
+      force:
+        description: 'Rebuild and republish even if this version is already released'
+        type: boolean
+        default: false
+  push:
+    branches: [perforce-patched]
+    paths:
+      - 'PerforceIntegration/src/**'
+      - 'perforce-patched/**'
+      - '.github/workflows/perforce-patched.yml'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: perforce-patched-release
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      # The fork carries the whole intellij-plugins tree: fetch only what the build reads.
+      - uses: actions/checkout@v4
+        with:
+          filter: blob:none
+          sparse-checkout: |
+            PerforceIntegration/src
+            perforce-patched
+          sparse-checkout-cone-mode: true
+
+      - name: Resolve the Rider release
+        id: rider
+        env:
+          WANTED: ${{ inputs.rider_version }}
+        run: |
+          python3 - <<'EOF' >> "$GITHUB_OUTPUT"
+          import json, os, urllib.request
+          releases = json.load(urllib.request.urlopen(
+              "https://data.services.jetbrains.com/products/releases?code=RD&type=release"))["RD"]
+          wanted = os.environ.get("WANTED", "").strip()
+          rel = next(r for r in releases if not wanted or r["version"] == wanted)
+          print(f"version={rel['version']}")
+          print(f"build={rel['build']}")
+          print(f"url={rel['downloads']['linux']['link']}")
+          EOF
+          cat "$GITHUB_OUTPUT"
+
+      - name: Decide whether to publish
+        id: plan
+        env:
+          BUILD: ${{ steps.rider.outputs.build }}
+          FORCE: ${{ inputs.force }}
+          EVENT: ${{ github.event_name }}
+        run: |
+          rev=$(tr -d '[:space:]' < perforce-patched/PATCH_REVISION)
+          tag="v$BUILD.$rev"
+          branch=$(echo "$BUILD" | cut -d. -f1-2)
+          git ls-remote --exit-code https://github.com/JetBrains/intellij-plugins "refs/heads/$branch" >/dev/null \
+            || { echo "::error::upstream has no branch $branch for Rider build $BUILD"; exit 1; }
+          exists=false
+          git ls-remote --exit-code --tags origin "refs/tags/$tag" >/dev/null && exists=true
+          publish=false
+          if [ "$EVENT" != push ] && { [ "$exists" = false ] || [ "$FORCE" = true ]; }; then publish=true; fi
+          if [ "$EVENT" = schedule ] && [ "$exists" = true ]; then echo "$tag already released"; fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "branch=$branch" >> "$GITHUB_OUTPUT"
+          echo "publish=$publish" >> "$GITHUB_OUTPUT"
+          echo "skip=$([ "$EVENT" = schedule ] && [ "$exists" = true ] && echo true || echo false)" >> "$GITHUB_OUTPUT"
+          echo "tag=$tag branch=$branch exists=$exists publish=$publish"
+
+      - name: Merge the patch onto the target upstream branch
+        if: steps.plan.outputs.skip != 'true'
+        id: src
+        env:
+          BRANCH: ${{ steps.plan.outputs.branch }}
+        run: |
+          base=$(tr -d '[:space:]' < perforce-patched/BASE_BRANCH)
+          if [ "$BRANCH" = "$base" ]; then
+            echo "root=$GITHUB_WORKSPACE/PerforceIntegration/src" >> "$GITHUB_OUTPUT"
+          else
+            bash perforce-patched/merge-sources.sh "$BRANCH" "$RUNNER_TEMP/merged"
+            echo "root=$RUNNER_TEMP/merged" >> "$GITHUB_OUTPUT"
+          fi
+
+      # Only what the build compiles against; streamed, so the ~1.6 GB archive never sits on disk.
+      - name: Download Rider ${{ steps.rider.outputs.version }}
+        if: steps.plan.outputs.skip != 'true'
+        id: dist
+        env:
+          URL: ${{ steps.rider.outputs.url }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/rider"
+          curl -fsSL "$URL" | tar -xz -C "$RUNNER_TEMP/rider" --wildcards \
+            '*/product-info.json' '*/lib/*' '*/jbr/*' '*/plugins/vcs-perforce/*' '*/plugins/platform-vcs-plugin/*'
+          home=$(dirname "$(find "$RUNNER_TEMP/rider" -maxdepth 2 -name product-info.json | head -1)")
+          echo "home=$home" >> "$GITHUB_OUTPUT"
+          ls "$home"
+
+      # Rider's own runtime: its jars target a newer class-file version than a stock JDK may read.
+      - name: Build
+        if: steps.plan.outputs.skip != 'true'
+        working-directory: perforce-patched
+        env:
+          JAVA_HOME: ${{ steps.dist.outputs.home }}/jbr
+          RIDER_HOME: ${{ steps.dist.outputs.home }}
+          SOURCE_ROOT: ${{ steps.src.outputs.root }}
+        run: |
+          chmod +x gradlew
+          ./gradlew --no-daemon --console=plain build printVersions "-PriderHome=$RIDER_HOME" "-PsourceRoot=$SOURCE_ROOT"
+
+      - name: Check the zip
+        if: steps.plan.outputs.skip != 'true'
+        id: zip
+        env:
+          TAG: ${{ steps.plan.outputs.tag }}
+        run: |
+          zip=$(ls perforce-patched/build/distributions/*.zip)
+          unzip -o -q "$zip" -d "$RUNNER_TEMP/zip"
+          jar="$RUNNER_TEMP/zip/vcs-perforce/lib/vcs-perforce.jar"
+          for c in PerforceLoadedTreeWalker PerforcePatchedUpdateSource PerforceReadOnlyFileStateManager UnversionedScopeScanner; do
+            unzip -l "$jar" | grep -q "org/jetbrains/idea/perforce/application/$c.class" || { echo "::error::$c.class missing"; exit 1; }
+          done
+          xml=$(unzip -p "$jar" META-INF/plugin.xml)
+          echo "$xml" | grep -q "<version>${TAG#v}</version>" || { echo "::error::plugin.xml version is not ${TAG#v}"; exit 1; }
+          echo "$xml" | grep -q PerforcePatchedUpdateSource || { echo "::error::update-source listener missing"; exit 1; }
+          echo "path=$zip" >> "$GITHUB_OUTPUT"
+          echo "name=$(basename "$zip")" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/upload-artifact@v4
+        if: steps.plan.outputs.skip != 'true'
+        with:
+          name: vcs-perforce-patched-${{ steps.rider.outputs.build }}
+          path: ${{ steps.zip.outputs.path }}
+
+      - name: Publish the release
+        if: steps.plan.outputs.publish == 'true' && steps.plan.outputs.skip != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.plan.outputs.tag }}
+          ZIP: ${{ steps.zip.outputs.path }}
+          RIDER_VERSION: ${{ steps.rider.outputs.version }}
+          BUILD: ${{ steps.rider.outputs.build }}
+        run: |
+          gh release delete "$TAG" --yes --cleanup-tag 2>/dev/null || true
+          gh release create "$TAG" "$ZIP" --target "$GITHUB_SHA" \
+            --title "Perforce plugin (patched) for Rider $RIDER_VERSION ($BUILD)" \
+            --notes "Rider's bundled Perforce plugin for build $BUILD, with the whole-tree VFS walk replaced by a walk of loaded folders only. Install from disk once; later builds arrive through the update feed this plugin registers."
+
+      - name: Update the feed
+        if: steps.plan.outputs.publish == 'true' && steps.plan.outputs.skip != 'true'
+        env:
+          TAG: ${{ steps.plan.outputs.tag }}
+          BUILD: ${{ steps.rider.outputs.build }}
+          NAME: ${{ steps.zip.outputs.name }}
+        run: |
+          # cone-mode sparse checkouts always include root files, so updatePlugins.xml is present
+          git fetch --depth=1 --filter=blob:none origin "$GITHUB_REF_NAME"
+          git checkout -B "$GITHUB_REF_NAME" "origin/$GITHUB_REF_NAME"
+          url="https://github.com/$GITHUB_REPOSITORY/releases/download/$TAG/$NAME"
+          python3 perforce-patched/update-feed.py updatePlugins.xml "${TAG#v}" "$BUILD" "$url"
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add updatePlugins.xml
+          if ! git diff --cached --quiet; then
+            git commit -m "Feed: ${TAG#v} for Rider build $BUILD"
+            git push origin "HEAD:$GITHUB_REF_NAME"
+          fi
